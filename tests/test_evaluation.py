@@ -186,7 +186,8 @@ def test_run_experiment_mini(tmp_path, monkeypatch):
     )
     out = run_experiment(cfg)
 
-    rows = list(csv.DictReader(open(tmp_path / "results.csv")))
+    with open(tmp_path / "results.csv") as f:
+        rows = list(csv.DictReader(f))
     # 1 model x 2 strategies x 2 rag x 2 repeats = 8 rows
     assert len(rows) == 8
     assert (tmp_path / "metrics.json").exists()

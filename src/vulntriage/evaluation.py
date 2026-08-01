@@ -303,10 +303,11 @@ def _agg(values: list[float]) -> dict[str, float]:
 
 def run_experiment(config: ExperimentConfig) -> dict:
     """Run the full experiment grid and write metrics.json + results.csv."""
-    from datetime import datetime
+    from datetime import UTC, datetime
 
     ground_truth = load_ground_truth(config.input_path)
-    out_dir = Path(config.output_dir or f"output/eval/{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
+    out_dir = Path(config.output_dir or f"output/eval/{ts}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     metric_keys = [

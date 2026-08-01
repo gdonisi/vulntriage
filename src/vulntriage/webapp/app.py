@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -293,7 +293,7 @@ async def run_new_submit(
 
     # dataset mode: uploads or sample.
     input_paths: list[str] = []
-    run_ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    run_ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
     # Precompute the run id so uploaded files land *inside* the real run dir
     # ("output/runs/<ts>-<hex>/..."), which start_triage will reuse. Saving
     # them under the bare "<ts>" dir left a ghost interrupted entry (no report

@@ -1,12 +1,10 @@
 <p align="center">
-  <img src="logo.jpg" alt="Logo" width="192">
+  <img src="logo.jpg" alt="Logo" height="192">
 </p>
 
-<h1 align="center">Vulntriage</h1>
+# Vulntriage: LLM-Enabled Vulnerability Investigation and Triaging System
 
-# LLM-Enabled Vulnerability Investigation and Triaging System
-
-An AI-driven vulnerability triage pipeline. It ingests scanner results, enriches each finding with LLM-generated threat context, scores exploitability (High/Medium/Low), prioritizes by composite risk, generates LLM remediation recommendations (optionally grounded by a light RAG knowledge base), and produces ranked HTML/PDF reports. A built-in evaluation harness runs an experiment grid to measure accuracy and throughput for the thesis.
+Vulntriage is an AI-driven vulnerability triage pipeline. It ingests scanner results, enriches each finding with LLM-generated threat context, scores exploitability (High/Medium/Low), prioritizes by composite risk, generates LLM remediation recommendations (optionally grounded by a light RAG knowledge base), and produces ranked HTML/PDF reports. A built-in evaluation harness runs an experiment grid to measure accuracy and throughput for the thesis.
 
 ## Thesis Question
 
@@ -250,6 +248,5 @@ LLM remediation.
 ## Tests
 
 ```bash
-uv run pytest
 uv run pytest --cov=vulntriage
 ```

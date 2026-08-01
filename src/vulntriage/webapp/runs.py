@@ -230,9 +230,9 @@ def start_triage(
     *run_id* lets the caller preallocate the run dir (e.g. so webapp uploads
     land inside it before the worker starts); when omitted a fresh id is made.
     """
-    from datetime import datetime
+    from datetime import UTC, datetime
 
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
     run_id = run_id or _new_run_id("triage", ts)
     run_dir = RUNS_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -379,9 +379,9 @@ def start_triage_scan(
     custom_local: bool = False,
 ) -> str:
     """Run a nuclei scan against *target*, then continue straight into triage."""
-    from datetime import datetime
+    from datetime import UTC, datetime
 
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
     run_id = _new_run_id("triage", ts)
     run_dir = RUNS_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -482,9 +482,9 @@ def start_eval(
     api_key: str | None = None,
     custom_local: bool = False,
 ) -> str:
-    from datetime import datetime
+    from datetime import UTC, datetime
 
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
     run_id = _new_run_id("eval", ts)
     run_dir = EVAL_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=True)

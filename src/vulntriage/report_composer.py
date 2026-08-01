@@ -7,7 +7,7 @@ a PDF report (via WeasyPrint). Both formats share a single HTML template.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -116,7 +116,7 @@ def _build_context(
     return {
         "provider": provider or "",
         "model": model or "",
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "generated_at": datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M"),
         "summary": {
             "total": len(findings),
             "high": high,
