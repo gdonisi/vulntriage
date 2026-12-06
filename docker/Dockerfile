@@ -10,7 +10,7 @@ FROM projectdiscovery/nuclei:v3 AS nuclei-src
 FROM ghcr.io/astral-sh/uv:latest AS uv-bin
 
 # ── Stage 3: runtime ────────────────────────────────────────────────────
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # System deps for WeasyPrint (PDF rendering)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 \
     libpangoft2-1.0-0 \
     shared-mime-info \
+    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy nuclei binary and pre-download templates

@@ -27,6 +27,11 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+# PEP 810 (Python 3.15): treat imports of scipy as lazy so the import cost is
+# only paid when Spearman's rho is actually computed (the --evaluate path), not
+# on every CLI start. On Python < 3.15 this is inert and imports remain eager.
+__lazy_modules__ = ["scipy", "scipy.stats"]
+
 from scipy.stats import spearmanr
 
 from .enricher import enrich_all
