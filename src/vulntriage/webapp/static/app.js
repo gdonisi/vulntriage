@@ -4,13 +4,14 @@ window.VulnTriage = (function () {
   function datalist() { return document.getElementById("models-dl"); }
 
   async function fetchModels(provider, customBaseUrl, apiKey) {
-    let url = `/models?provider=${encodeURIComponent(provider)}`;
-    if (provider === "custom" && customBaseUrl) {
-      url += `&base_url=${encodeURIComponent(customBaseUrl)}`;
-      if (apiKey) url += `&api_key=${encodeURIComponent(apiKey)}`;
-    }
     try {
-      const r = await fetch(url, { cache: "no-store" });
+      const r = provider === "custom"
+        ? await fetch("/models", {
+            method: "POST",
+            cache: "no-store",
+            body: new URLSearchParams({ provider, base_url: customBaseUrl, api_key: apiKey }),
+          })
+        : await fetch(`/models?provider=${encodeURIComponent(provider)}`, { cache: "no-store" });
       const j = await r.json();
       return Array.isArray(j.models) ? j.models : [];
     } catch (e) { return []; }
@@ -31,13 +32,13 @@ window.VulnTriage = (function () {
     if (!selectEl) return;
     let baseUrl = "", apiKey = "";
     if (selectEl.value === "custom") {
-      const k = document.querySelector("input[name=api_key]");
-      apiKey = k ? k.value : "";
       if (selectEl.name === "ensemble_provider") {
         const row = selectEl.closest("[data-model-row]");
         const b = row ? row.querySelector("input[name=ensemble_base_url]") : null;
         baseUrl = b ? b.value : "";
       } else {
+        const k = document.querySelector("input[name=api_key]");
+        apiKey = k ? k.value : "";
         const b = document.querySelector("input[name=custom_base_url]");
         baseUrl = b ? b.value : "";
       }
@@ -193,9 +194,7 @@ window.VulnTriage = (function () {
   if (initialState !== "running" && initialState !== "pending") return;
 
   const logBody = document.querySelector(".log-body");
-  const statusUrl = kind === "triage"
-    ? `/runs/${runId}/status`
-    : `/runs/${runId}/status`;
+  const statusUrl = `/${kind === "triage" ? "runs" : "eval"}/${runId}/status`;
 
   let halted = false;
 

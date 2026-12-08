@@ -9,6 +9,5 @@
   ],
   "prompt_strategies": ["few-shot", "zero-shot"],
   "rag_conditions": [true, false],
-  "repeats": 3,
-  "output_dir": "output/eval"
+  "repeats": 3
 }

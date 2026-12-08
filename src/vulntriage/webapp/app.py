@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from ..llm import LOCAL_PROVIDERS, PROVIDER_LABELS, is_local_provider, list_models
+from ..scorer import validate_quorum
 from . import runs as runs_mod
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -57,10 +57,9 @@ PROVIDERS = [
 
 @contextlib.asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    """Create run dirs and recover interrupted on-disk runs on startup."""
+    """Create directories for dashboard artifacts."""
     runs_mod.RUNS_ROOT.mkdir(parents=True, exist_ok=True)
     runs_mod.EVAL_ROOT.mkdir(parents=True, exist_ok=True)
-    runs_mod.recover_interrupted()
     yield
 
 
@@ -178,7 +177,26 @@ def run_new_form(request: Request) -> HTMLResponse:
 
 
 @app.get("/models", response_class=JSONResponse)
-def models_for_provider(
+def models_for_provider(provider: str) -> JSONResponse:
+    if provider == "custom":
+        return JSONResponse({"models": [], "error": "Use POST for custom model lookup."})
+    return _model_options(provider)
+
+
+@app.post("/models", response_class=JSONResponse)
+def custom_model_options(
+    provider: str = Form(...),
+    base_url: str | None = Form(None),
+    api_key: str | None = Form(None),
+) -> JSONResponse:
+    if provider != "custom":
+        raise HTTPException(status_code=400, detail="POST model lookup requires a custom provider.")
+    if not base_url or not base_url.strip():
+        return JSONResponse({"models": [], "error": "Enter a base URL for model lookup."})
+    return _model_options(provider, base_url.strip(), api_key)
+
+
+def _model_options(
     provider: str,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -196,8 +214,8 @@ def models_for_provider(
         return JSONResponse({"models": [], "error": f"unknown provider: {provider}"})
     try:
         models = list_models(provider, base_url=base_url, api_key=api_key)
-    except Exception as e:  # noqa: BLE001 — best-effort; never block the form
-        return JSONResponse({"models": [], "error": str(e)})
+    except Exception:  # noqa: BLE001 — provider errors can contain credentials
+        return JSONResponse({"models": [], "error": "Could not load models from the provider."})
     return JSONResponse({"models": models, "error": None})
 
 
@@ -265,6 +283,11 @@ async def run_new_submit(
             })
         ensemble = members
 
+    try:
+        validate_quorum(len(ensemble) + 1 if ensemble else 0, quorum)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     reasoning = reasoning_effort or None
     asset = asset_registry or None
 
@@ -292,28 +315,16 @@ async def run_new_submit(
         return RedirectResponse(url=f"/runs/{run_id}", status_code=303)
 
     # dataset mode: uploads or sample.
-    input_paths: list[str] = []
-    run_ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
-    # Precompute the run id so uploaded files land *inside* the real run dir
-    # ("output/runs/<ts>-<hex>/..."), which start_triage will reuse. Saving
-    # them under the bare "<ts>" dir left a ghost interrupted entry (no report
-    # ever appeared there) on every upload-based run.
-    run_id = runs_mod._new_run_id("triage", run_ts)
-    for i, uf in enumerate(files):
-        if not uf.filename:
-            continue
-        saved = runs_mod.RUNS_ROOT / run_id / f"upload_{i}_{uf.filename}"
-        saved.parent.mkdir(parents=True, exist_ok=True)
+    input_paths = [str(SAMPLE_INPUT)] if use_sample and SAMPLE_INPUT.exists() else []
+    uploads = [file for file in files if file.filename]
+    if not input_paths and not uploads:
+        raise HTTPException(status_code=400, detail="Provide at least one input file.")
+    run_dir = runs_mod.reserve_triage_dir()
+    for i, uf in enumerate(uploads):
+        filename = Path((uf.filename or "").replace("\\", "/")).name
+        saved = run_dir / f"upload_{i}_{filename}"
         saved.write_bytes(await uf.read())
         input_paths.append(str(saved))
-    if use_sample and SAMPLE_INPUT.exists():
-        input_paths.insert(0, str(SAMPLE_INPUT))
-    if not input_paths:
-        # Clean the empty upload dir.
-        d = runs_mod.RUNS_ROOT / run_id
-        if d.exists() and not any(d.iterdir()):
-            d.rmdir()
-        raise HTTPException(status_code=400, detail="Provide at least one input file.")
     run_id = runs_mod.start_triage(
         input_paths=input_paths,
         provider=provider,
@@ -331,16 +342,14 @@ async def run_new_submit(
         custom_base_url=custom_base_url.strip() or None,
         api_key=api_key.strip() or None,
         custom_local=custom_local,
-        run_id=run_id,
+        run_id=run_dir.name,
     )
     return RedirectResponse(url=f"/runs/{run_id}", status_code=303)
 
 
 @app.get("/runs/{run_id}", response_class=HTMLResponse)
 def run_detail(request: Request, run_id: str) -> HTMLResponse:
-    record = runs_mod.registry.get(run_id) or runs_mod.record_from_disk(run_id, "triage")
-    if not record.run_dir.exists():
-        raise HTTPException(status_code=404, detail="Run not found.")
+    record = _live_or_disk(run_id, "triage")
     return _render(request, "run_detail.html", record=record)
 
 
@@ -433,7 +442,7 @@ def eval_new_submit(
     input_path: str = Form(...),
     provider: str = Form(...),
     model: str = Form(...),
-    repeats: int = Form(3),
+    repeats: int = Form(3, ge=1),
     local_only: bool = Form(False),
     custom_base_url: str = Form(""),
     api_key: str = Form(""),
@@ -444,7 +453,7 @@ def eval_new_submit(
         raise HTTPException(
             status_code=400, detail="Base URL is required for custom providers."
         )
-    if not Path(input_path).exists():
+    if not Path(input_path).is_file():
         raise HTTPException(status_code=400, detail=f"Input dataset not found: {input_path}")
     run_id = runs_mod.start_eval(
         input_path=input_path,
@@ -461,9 +470,7 @@ def eval_new_submit(
 
 @app.get("/eval/{run_id}", response_class=HTMLResponse)
 def eval_detail(request: Request, run_id: str) -> HTMLResponse:
-    record = runs_mod.registry.get(run_id) or runs_mod.record_from_disk(run_id, "eval")
-    if not record.run_dir.exists():
-        raise HTTPException(status_code=404, detail="Eval run not found.")
+    record = _live_or_disk(run_id, "eval")
     metrics: dict[str, Any] = {}
     if record.metrics_path and record.metrics_path.exists():
         metrics = json.loads(record.metrics_path.read_text())
@@ -471,12 +478,32 @@ def eval_detail(request: Request, run_id: str) -> HTMLResponse:
 
 
 @app.get("/eval/{run_id}/metrics")
-def eval_metrics(run_id: str) -> FileResponse:
-    record = runs_mod.registry.get(run_id) or runs_mod.record_from_disk(run_id, "eval")
+def eval_metrics(run_id: str) -> JSONResponse:
+    record = _live_or_disk(run_id, "eval")
     p = record.run_dir / "metrics.json"
-    if not p.exists():
+    if not p.is_file():
         raise HTTPException(status_code=404, detail="metrics.json not yet generated.")
-    return FileResponse(str(p), media_type="application/json", filename=p.name)
+    metrics = json.loads(p.read_text())
+    # Historical summaries may contain the original provider connection fields.
+    for model in metrics.get("config", {}).get("models", []):
+        model.pop("api_key", None)
+        model.pop("base_url", None)
+    return JSONResponse(
+        metrics, headers={"content-disposition": 'attachment; filename="metrics.json"'}
+    )
+
+
+@app.get("/eval/{run_id}/status")
+def eval_status(run_id: str) -> JSONResponse:
+    return JSONResponse(_live_or_disk(run_id, "eval").to_status())
+
+
+@app.get("/eval/{run_id}/remediation-review")
+def eval_remediation_review(run_id: str) -> FileResponse:
+    path = _live_or_disk(run_id, "eval").run_dir / "remediation_review.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Remediation review is not available.")
+    return FileResponse(path, media_type="application/json", filename=path.name)
 
 
 # --------------------------------------------------------------------------- #
@@ -514,8 +541,10 @@ def _validate_provider(provider: str, local_only: bool, *, custom_local: bool = 
 
 def _live_or_disk(run_id: str, kind: str) -> runs_mod.RunRecord:
     rec = runs_mod.registry.get(run_id)
-    if rec is None:
+    if rec is None or rec.kind != kind:
         rec = runs_mod.record_from_disk(run_id, kind)
+    if not rec.run_dir.is_dir():
+        raise HTTPException(status_code=404, detail="Run not found.")
     return rec
 
 

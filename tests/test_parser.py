@@ -96,3 +96,19 @@ def test_parse_openvas_non_numeric_port(tmp_path):
     assert len(findings) == 1
     assert findings[0].port is None
     assert findings[0].host == "10.0.0.3"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("NaN", None), ("-1", None), ("11", None), ("0", 0)]
+)
+def test_parsers_normalize_invalid_cvss_and_preserve_zero(tmp_path, value, expected):
+    payloads = {
+        "json": f'[{{"description":"Test finding","cvss":"{value}"}}]',
+        "jsonl": f'{{"info":{{"classification":{{"cvss-score":"{value}"}}}}}}\n',
+        "csv": f"IP,Port,CVSS\n127.0.0.1,80,{value}\n",
+    }
+    for extension, payload in payloads.items():
+        path = tmp_path / f"findings.{extension}"
+        path.write_text(payload)
+        (finding,) = parse(path)
+        assert finding.cvss == expected

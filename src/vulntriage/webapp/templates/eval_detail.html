@@ -89,6 +89,10 @@
     <thead><tr><th>Metric</th><th>Value</th></tr></thead>
     <tbody>
       <tr><td>CVSS-only Spearman ρ</td><td>{{ metrics.baselines.cvss_only_spearman }}</td></tr>
+      {% if metrics.baselines.cvss_only_classification is defined %}
+      <tr><td>CVSS-only macro F1</td><td>{{ metrics.baselines.cvss_only_classification.f1 }}</td></tr>
+      <tr><td>Ground-truth support</td><td>{% for label, count in metrics.baselines.classification_support.items() %}{{ label }} {{ count }}{% if not loop.last %}, {% endif %}{% endfor %}</td></tr>
+      {% endif %}
       <tr><td>Manual triage (s)</td><td>{{ metrics.baselines.manual_triage_seconds }}</td></tr>
     </tbody>
   </table>
@@ -96,8 +100,8 @@
 
   <div class="actions">
     <a class="btn" href="/eval/{{ record.run_id }}/metrics" download>Download metrics.json</a>
-    {% if (record.run_dir / "results.csv").exists() %}
-    <a class="btn ghost" href="/eval/{{ record.run_id }}/metrics">Open metrics.json</a>
+    {% if metrics.remediation_review_index %}
+    <a class="btn ghost" href="/eval/{{ record.run_id }}/remediation-review" download>Download remediation review</a>
     {% endif %}
   </div>
   {% elif record.state == "done" %}

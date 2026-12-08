@@ -45,7 +45,7 @@ def enrich(finding: RawFinding, client: LLMClient) -> EnrichedFinding:
         service=finding.service or "unknown",
         description=finding.description,
         cve=finding.cve or "none",
-        cvss=finding.cvss or "n/a",
+        cvss=finding.cvss if finding.cvss is not None else "n/a",
     )
     raw_response = client.complete(SYSTEM_PROMPT, user)
     context = _extract_json_field(raw_response, "context")

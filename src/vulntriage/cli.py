@@ -66,6 +66,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .artifacts import create_run_dir, write_json
 from .evaluation import (
     ExperimentConfig,
     ModelSpec,
@@ -74,8 +75,9 @@ from .evaluation import (
 )
 from .llm import LOCAL_PROVIDERS, is_local_provider, make_client
 from .parser import parse
-from .pipeline import run_pipeline
+from .pipeline import finding_counts, run_pipeline
 from .scanner import run_nmap, run_nuclei
+from .scorer import validate_quorum
 
 # Sentinel for ``--save-intermediates`` with no explicit path: intermediates
 # are written under ``<run_dir>/intermediates/``.
@@ -328,8 +330,6 @@ def _validate_custom_args(args: argparse.Namespace) -> str | None:
 
 def _run_evaluate(args: argparse.Namespace) -> int:
     """Run the evaluation experiment grid."""
-    ts = _timestamp()
-
     # Custom provider validation for --evaluate (single-model path only).
     if not args.eval_config:
         err = _validate_custom_args(args)
@@ -338,10 +338,13 @@ def _run_evaluate(args: argparse.Namespace) -> int:
             return 2
 
     if args.eval_config:
-        config = load_config(args.eval_config)
-        # Fall back to a timestamped dir if the config doesn't specify one.
-        if not config.output_dir:
-            config.output_dir = f"output/eval/{ts}"
+        try:
+            config = load_config(args.eval_config)
+        except (ValueError, OSError) as exc:
+            print(f"Invalid evaluation config: {exc}", file=sys.stderr)
+            return 2
+        if args.output:
+            config.output_dir = args.output
     else:
         if not args.provider or not args.model:
             print(
@@ -374,12 +377,13 @@ def _run_evaluate(args: argparse.Namespace) -> int:
                     base_url=args.base_url,
                     api_key=args.api_key,
                     local=args.local,
+                    reasoning_effort=args.reasoning_effort,
                 )
             ],
             prompt_strategies=["few-shot", "zero-shot"],
             rag_conditions=[True, False],
             repeats=args.repeats,
-            output_dir=args.output or f"output/eval/{ts}",
+            output_dir=args.output,
         )
 
     if args.local_only:
@@ -388,7 +392,11 @@ def _run_evaluate(args: argparse.Namespace) -> int:
             print(err, file=sys.stderr)
             return 2
 
-    run_experiment(config)
+    try:
+        run_experiment(config)
+    except (ValueError, OSError) as exc:
+        print(f"Evaluation failed: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -446,11 +454,16 @@ def main(argv: list[str] | None = None) -> int:
             if prov == "custom":
                 print(
                     "Custom providers are not supported in --ensemble from the CLI "
-                    "(no way to pass --base-url per member); use an --eval-config "
-                    "file or the webapp.",
+                "(no way to pass --base-url per member); use the webapp.",
                     file=sys.stderr,
                 )
                 return 2
+
+    try:
+        validate_quorum(len(ensemble_members) + 1 if ensemble_members else 0, args.quorum)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
     # Validate custom-provider args early before any work.
     if not args.scan_only and not args.evaluate:
@@ -535,13 +548,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     # Compute the run id once so the report dir and the intermediates dir share it.
-    ts = _timestamp()
     if args.output and args.output_format in ("html", "pdf", "both"):
         run_dir = Path(args.output)
     elif args.output:
         run_dir = Path(args.output).parent
     else:
-        run_dir = Path("output/runs") / ts
+        run_dir = create_run_dir(Path("output/runs"), _timestamp())
+    state_path = run_dir / "run.json" if not args.output else None
+    if state_path:
+        write_json(state_path, {"state": "running"})
 
     save_inter = args.save_intermediates is not None
     # An explicit --save-intermediates <dir> writes there directly (preserving
@@ -551,22 +566,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.save_intermediates and args.save_intermediates != _DEFAULT_INTERMEDIATES
         else None
     )
-    result = run_pipeline(
-        findings,
-        client,
-        out_dir=run_dir,
-        output_format=args.output_format,
-        remediate=args.remediate,
-        use_rag=args.rag,
-        kb_path=args.kb,
-        prompt_strategy=args.prompt_strategy,
-        asset_registry=args.asset_registry,
-        save_intermediates_flag=save_inter,
-        intermediates_dir=explicit_inter,
-        text_output=args.output if args.output_format == "text" else None,
-        scoring_clients=scoring_clients,
-        scoring_quorum=args.quorum,
-    )
+    try:
+        result = run_pipeline(
+            findings,
+            client,
+            out_dir=run_dir,
+            output_format=args.output_format,
+            remediate=args.remediate,
+            use_rag=args.rag,
+            kb_path=args.kb,
+            prompt_strategy=args.prompt_strategy,
+            asset_registry=args.asset_registry,
+            save_intermediates_flag=save_inter,
+            intermediates_dir=explicit_inter,
+            text_output=args.output if args.output_format == "text" else None,
+            scoring_clients=scoring_clients,
+            scoring_quorum=args.quorum,
+        )
+    except Exception as exc:
+        if state_path:
+            write_json(state_path, {"state": "failed"})
+        if isinstance(exc, (ValueError, OSError)):
+            print(f"Triage failed: {exc}", file=sys.stderr)
+            return 2
+        raise
+    if state_path:
+        write_json(state_path, {"state": "done", "counts": finding_counts(result.prioritized)})
     if result.text_report is not None:
         print(result.text_report)
     return 0

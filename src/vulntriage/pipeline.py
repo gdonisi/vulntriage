@@ -25,7 +25,7 @@ from .prioritizer import load_asset_registry, prioritize
 from .remediator import remediate_all
 from .report_composer import compose as compose_report
 from .reporter import render
-from .scorer import score_all
+from .scorer import score_all, validate_quorum
 
 
 @dataclass
@@ -41,6 +41,16 @@ class RunResult:
     written: dict[str, str] = field(default_factory=dict)
     text_report: str | None = None
     intermediates_dir: Path | None = None
+
+
+def finding_counts(prioritized: Sequence[PrioritizedFinding]) -> dict[str, int]:
+    return {
+        "total": len(prioritized),
+        "high": sum(f.exploitability.value == "High" for f in prioritized),
+        "medium": sum(f.exploitability.value == "Medium" for f in prioritized),
+        "low": sum(f.exploitability.value == "Low" for f in prioritized),
+        "unresolved": sum(getattr(f, "ensemble_unresolved", False) for f in prioritized),
+    }
 
 
 def write_intermediates(
@@ -104,6 +114,8 @@ def run_pipeline(
     ``save_intermediates_flag`` is set, intermediates go to
     ``intermediates_dir`` if given, else ``out_dir/intermediates/``.
     """
+    validate_quorum(len(scoring_clients or []), scoring_quorum)
+    assets = load_asset_registry(asset_registry)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     few_shot = prompt_strategy == "few-shot"
@@ -139,7 +151,6 @@ def run_pipeline(
 
     # 3. Prioritize.
     print("[pipeline] prioritizing...")
-    assets = load_asset_registry(asset_registry)
     prioritized = prioritize(scored, assets)
 
     # 4. Remediate (optional, v2).

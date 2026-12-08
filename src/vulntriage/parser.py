@@ -18,18 +18,19 @@ from pathlib import Path
 from .models import RawFinding
 
 
-def _safe_float(value: object) -> float | None:
-    """Parse *value* as float, returning None for None/empty/non-numeric.
+def _parse_cvss(value: object) -> float | None:
+    """Read a scanner score, treating missing or out-of-range values as unknown.
 
     Real scanner output carries cvss-score as e.g. "N/A" or an outright null;
     a bare ``float(value)`` would raise and abort the whole parse.
     """
-    if value is None or value == "":
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        score = float(value)
+    except (OverflowError, ValueError):
         return None
+    return score if 0 <= score <= 10 else None
 
 
 def parse(path: str | Path) -> list[RawFinding]:
@@ -131,7 +132,7 @@ def _parse_nuclei(path: Path) -> list[RawFinding]:
                     source="nuclei",
                     host=record.get("host", record.get("matched-at", "unknown")),
                     description=desc,
-                    cvss=_safe_float(cvss_raw),
+                    cvss=_parse_cvss(cvss_raw),
                     cve=cve_id,
                     raw=record,
                 )
@@ -185,13 +186,7 @@ def _parse_openvas(path: Path) -> list[RawFinding]:
             description = " — ".join(desc_parts) if desc_parts else "OpenVAS finding"
 
             # CVSS
-            cvss_raw = (row.get("CVSS") or "").strip()
-            cvss: float | None = None
-            if cvss_raw:
-                try:
-                    cvss = float(cvss_raw)
-                except ValueError:
-                    pass
+            cvss = _parse_cvss(row.get("CVSS"))
 
             # CVE — semicolon-separated list; take the first one.
             cves_raw = (row.get("CVEs") or "").strip()
@@ -235,7 +230,7 @@ def _parse_synthetic(path: Path) -> list[RawFinding]:
                 port=item.get("port"),
                 service=item.get("service"),
                 description=item["description"],
-                cvss=item.get("cvss"),
+                cvss=_parse_cvss(item.get("cvss")),
                 cve=item.get("cve"),
                 raw=item,
             )

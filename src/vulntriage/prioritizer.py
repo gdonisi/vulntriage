@@ -29,8 +29,24 @@ def load_asset_registry(path: str | Path | None) -> dict[str, float]:
     p = Path(path)
     if not p.exists():
         return {}
-    data = yaml.safe_load(p.read_text()) or {}
-    return {str(k): float(v) for k, v in data.items()}
+    data = yaml.safe_load(p.read_text())
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{p}: expected a mapping of hostnames to criticality values")
+    return {str(host): _asset_value(value, str(host)) for host, value in data.items()}
+
+
+def _asset_value(value: object, host: str) -> float:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        try:
+            criticality = float(value)
+        except (OverflowError, ValueError):
+            pass
+        else:
+            if 0 <= criticality <= 1:
+                return criticality
+    raise ValueError(f"Asset criticality for {host!r} must be a finite number between 0 and 1")
 
 
 def prioritize(
@@ -42,9 +58,9 @@ def prioritize(
     prioritized: list[PrioritizedFinding] = []
     for f in findings:
         cvss = f.cvss if f.cvss is not None else DEFAULT_CVSS
-        cvss_norm = min(cvss, 10.0) / 10.0
+        cvss_norm = cvss / 10.0
         exp = f.exploitability.numeric()
-        asset = assets.get(f.host, 0.5)
+        asset = _asset_value(assets.get(f.host, 0.5), f.host)
         risk = (cvss_norm * 0.5) + (exp * 0.3) + (asset * 0.2)
         prioritized.append(
             PrioritizedFinding(

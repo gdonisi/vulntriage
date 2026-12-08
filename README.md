@@ -115,15 +115,18 @@ falls back to ``docker run my-nuclei`` automatically.
 
 ## Output layout
 
-Each triage run writes to its own timestamped directory so previous results
-are never overwritten:
+Default run directories combine a UTC timestamp with a unique suffix. The CLI
+and webapp reserve each directory before writing. An explicit output directory
+can be reused to replace reports or evaluation files.
 
-- `output/runs/<YYYYMMDD-HHMMSS>/report.html`, `report.pdf` — HTML/PDF
+- `output/runs/<YYYYMMDD-HHMMSS>-<suffix>/report.html`, `report.pdf` — HTML/PDF
   reports (text still goes to stdout unless `--output` is a file). Pass
   `--output <dir>` to choose a specific run directory instead.
-- `output/eval/<YYYYMMDD-HHMMSS>/metrics.json`, `results.csv` — experiment
+- `output/eval/<YYYYMMDD-HHMMSS>-<suffix>/metrics.json`, `results.csv` — experiment
   grid outputs. Pass `--output <dir>` (or `output_dir` in the eval config) to
   override.
+- `run.json` records the state of web jobs and default CLI triage runs.
+  The dashboard also opens historical reports created before this file existed.
 - `--save-intermediates` (with no value) dumps the enriched/scored/
   prioritized/remediated JSON to `<run_dir>/intermediates/`.
 
@@ -170,8 +173,10 @@ See `docs/specs/webapp-design.md` for the design and `docs/specs/ensemble-and-mo
 
 ## Evaluation harness
 
-Run the experiment grid (models × prompt strategies × RAG on/off) and write
-`output/eval/metrics.json` + `output/eval/results.csv`:
+Run the experiment grid for each model and prompt strategy. Within a
+repetition, RAG-on and RAG-off reuse the same enriched, scored and prioritized
+findings. Each condition makes its own remediation calls. RAG-on requires a
+nonempty knowledge base.
 
 ```bash
 # Single-model grid (1 model × 2 strategies × 2 RAG × 3 repeats)
@@ -183,10 +188,26 @@ cp data/eval_config.example.json data/eval_config.json
 uv run python main.py --evaluate --eval-config data/eval_config.json
 ```
 
-Metrics per run: precision / recall / F1 of exploitability labels vs CVSS
-exploit-maturity ground truth, Spearman rank correlation of the pipeline
-ordering (and a CVSS-only baseline) vs the ground-truth ordering, pipeline
-wall-clock latency, modelled manual-triage time, and token usage.
+`metrics.json` and `results.csv` include macro precision, recall and F1 over
+classes present in the classification ground truth, scoring fallback counts,
+Spearman rank correlation, latency and tokens. Findings with unknown
+exploit maturity stay in the ranking. The summary includes support for
+each class and a CVSS-only classification baseline. It assigns High from
+7.0, Medium from 4.0 and Low below 4.0, using 5.0 when CVSS is missing.
+Each condition includes the cost of the shared stages plus its own
+remediation cost. Summing the condition totals counts the shared work twice.
+
+When both RAG conditions run, `remediation_review.json` presents the candidates
+in shuffled order with the condition labels removed. Give each reviewer a copy
+of that file. Score correctness, applicability and actionability from 0 to 2
+using the remediation rubric in thesis Chapter 7. Record critical errors and
+leave judgments null when the evidence is insufficient. Use
+`remediation_review_index` in `metrics.json` to join the judgments to pairs and
+conditions after review.
+Grounding and nonempty-step counts describe output coverage.
+
+Version 2 of the evaluation schema uses paired RAG runs and a support-based
+macro average. Earlier archives describe the evaluation that produced them.
 
 ## Pipeline (v2)
 
@@ -247,6 +268,18 @@ LLM remediation.
 
 ## Tests
 
+PDF tests load WeasyPrint's native libraries. On macOS with Homebrew, install
+Pango and include Homebrew's library directory in the test process:
+
 ```bash
-uv run pytest --cov=vulntriage
+brew install pango
+DYLD_FALLBACK_LIBRARY_PATH="$(brew --prefix)/lib" uv run --locked pytest --cov=vulntriage
+```
+
+On Ubuntu, install `libpango-1.0-0` and `libpangoft2-1.0-0`, then run:
+
+```bash
+uv sync --locked
+uv run --locked pytest --cov=vulntriage
+uvx ruff@0.17.6 check .
 ```

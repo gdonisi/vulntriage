@@ -21,6 +21,7 @@ from vulntriage.evaluation import (
     precision_recall_f1,
     run_experiment,
     spearman_rank,
+    validate_config,
 )
 from vulntriage.llm import OpenAICompatibleClient
 from vulntriage.models import Exploitability, PrioritizedFinding
@@ -99,6 +100,15 @@ def test_precision_recall_f1_perfect():
     assert prf["precision"] == 1.0
     assert prf["recall"] == 1.0
     assert prf["f1"] == 1.0
+
+
+def test_precision_recall_f1_with_absent_classes():
+    labels = ["High", "High", "Medium"]
+    assert precision_recall_f1(labels, labels)["f1"] == 1.0
+    assert precision_recall_f1(["Low", "High", "Medium"], labels)["f1"] == pytest.approx(
+        0.8333
+    )
+    assert precision_recall_f1([], []) == {"precision": None, "recall": None, "f1": None}
 
 
 def test_precision_recall_f1_partial():
@@ -193,7 +203,12 @@ def _fake_run_once(input_path, client, **kw):
 class _DummyClient:
     def __init__(self, model):
         self.model = model
-        self.total_tokens = 0
+        self.total_tokens = 5
+        self.input_tokens = 3
+        self.output_tokens = 2
+
+    def complete(self, system, user):
+        return '{"steps": ["Apply the supported update."], "rationale": "Test remediation."}'
 
 
 @pytest.mark.parametrize("output_tokens", [12, None])
@@ -203,8 +218,12 @@ def test_run_experiment_mini(tmp_path, monkeypatch, output_tokens):
     monkeypatch.setattr(
         ev, "make_client", lambda p, m, reasoning_effort=None, **kw: _DummyClient(m)
     )
+    shared_runs = []
+
     def run_once(*args, **kwargs):
+        assert kwargs["remediate"] is False
         result = _fake_run_once(*args, **kwargs)
+        shared_runs.append(result.prioritized)
         result.input_tokens = 30
         result.output_tokens = output_tokens
         return result
@@ -215,7 +234,7 @@ def test_run_experiment_mini(tmp_path, monkeypatch, output_tokens):
         input_path=str(DATA_DIR / "synthetic_findings.json"),
         asset_registry=str(DATA_DIR / "assets.yaml"),
         kb_path=str(DATA_DIR / "cve_kb.json"),
-        models=[ModelSpec("mock", "mock-a")],
+        models=[ModelSpec("custom", "mock-a", "https://example.invalid/v1", "example-secret")],
         prompt_strategies=["few-shot", "zero-shot"],
         rag_conditions=[True, False],
         repeats=2,
@@ -227,19 +246,55 @@ def test_run_experiment_mini(tmp_path, monkeypatch, output_tokens):
         rows = list(csv.DictReader(f))
     # 1 model x 2 strategies x 2 rag x 2 repeats = 8 rows
     assert len(rows) == 8
+    assert len(shared_runs) == 4
     for row in rows:
-        assert row["total_tokens"] == "42"
-        assert row["input_tokens"] == "30"
-        assert row["output_tokens"] == ("" if output_tokens is None else "12")
-    assert (tmp_path / "metrics.json").exists()
+        assert row["total_tokens"] == "47"
+        assert row["input_tokens"] == "33"
+        assert row["output_tokens"] == ("" if output_tokens is None else "14")
+        assert row["n_grounded"] == ("20" if row["rag"] == "True" else "0")
+        assert row["n_with_steps"] == "20"
+    metrics = (tmp_path / "metrics.json").read_text()
+    assert "example-secret" not in metrics
+    assert "api_key" not in metrics
+    assert out["format_version"] == 2
     assert len(out["cells"]) == 4
     assert "cvss_only_spearman" in out["baselines"]
+    assert out["baselines"]["classification_support"] == {"High": 7, "Medium": 3, "Low": 1}
+    assert set(out["baselines"]["cvss_only_classification"]) == {"precision", "recall", "f1"}
     assert "manual_triage_seconds" in out["baselines"]
+    review = json.loads((tmp_path / "remediation_review.json").read_text())
+    assert len(review["candidates"]) == 160
+    pairs = {}
+    for candidate in review["candidates"]:
+        assert candidate["correctness"] is None
+        assert candidate["applicability"] is None
+        assert candidate["actionability"] is None
+        assert candidate["critical_error"] is None
+        assert "rag" not in candidate and "pair_id" not in candidate
+        entry = out["remediation_review_index"][candidate["id"]]
+        pairs.setdefault(entry["pair_id"], []).append(entry["rag"])
+    assert len(pairs) == 80
+    assert all(sorted(conditions) == [False, True] for conditions in pairs.values())
     # Perfect prediction -> F1 should be 1.0 in every cell.
     for cell in out["cells"].values():
         assert cell["f1"]["mean"] == 1.0
-        assert cell["input_tokens"] == {"mean": 30.0, "std": 0.0}
+        assert cell["input_tokens"] == {"mean": 33.0, "std": 0.0}
         assert cell["output_tokens"] == {
-            "mean": output_tokens,
+            "mean": None if output_tokens is None else output_tokens + 2,
             "std": None if output_tokens is None else 0.0,
         }
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("repeats", 0, "positive integer"),
+    ("repeats", True, "positive integer"),
+    ("prompt_strategies", ["typo"], "Prompt strategies"),
+    ("rag_conditions", [1], "boolean"),
+    ("models", [], "at least one model"),
+    ("models", [ModelSpec("lmstudio", "m"), ModelSpec("lmstudio", "m")], "Duplicate"),
+])
+def test_invalid_evaluation_config(field, value, message):
+    config = ExperimentConfig(input_path="unused.json", models=[ModelSpec("lmstudio", "m")])
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match=message):
+        validate_config(config)

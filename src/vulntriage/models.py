@@ -29,12 +29,14 @@ class RawFinding(BaseModel):
     """A normalized vulnerability finding straight from a scanner."""
 
     id: str
-    source: str = Field(description="Scanner that produced this finding: nmap|nuclei|openvas|synthetic")
+    source: str = Field(
+        description="Scanner that produced this finding: nmap|nuclei|openvas|synthetic"
+    )
     host: str
     port: int | None = None
     service: str | None = None
     description: str
-    cvss: float | None = None
+    cvss: float | None = Field(default=None, ge=0, le=10, allow_inf_nan=False)
     cve: str | None = None
     raw: dict[str, Any] = Field(default_factory=dict, description="Original scanner record")
 
@@ -58,6 +60,7 @@ class ScoredFinding(EnrichedFinding):
     exploitability: Exploitability
     exploitability_rationale: str = ""
     scoring_model: str | None = None
+    scoring_fallback: bool = False
     # Ensemble only — ``model_name -> label`` for each scoring model.
     exploitability_votes: dict[str, str] = Field(default_factory=dict)
     # Ensemble only — accepted strict-majority quorum threshold.
@@ -69,7 +72,7 @@ class ScoredFinding(EnrichedFinding):
 class PrioritizedFinding(ScoredFinding):
     """A scored finding ranked by composite risk score."""
 
-    asset_criticality: float = 0.5
+    asset_criticality: float = Field(default=0.5, ge=0, le=1, allow_inf_nan=False)
     risk_score: float = 0.0
     rank: int = 0
 

@@ -68,18 +68,19 @@ def score(finding: EnrichedFinding, client: LLMClient, *, few_shot: bool = True)
         service=finding.service or "unknown",
         description=finding.description,
         cve=finding.cve or "none",
-        cvss=finding.cvss or "n/a",
+        cvss=finding.cvss if finding.cvss is not None else "n/a",
         context=finding.context,
     )
     raw_response = client.complete(SYSTEM_PROMPT, user)
     label_str = _extract_json_field(raw_response, "exploitability")
     rationale = _extract_json_field(raw_response, "rationale") or ""
-    exploitability = _coerce_label(label_str, finding)
+    exploitability = _coerce_label(label_str)
     return ScoredFinding(
         **finding.model_dump(),
-        exploitability=exploitability,
+        exploitability=exploitability or _fallback_label(finding),
         exploitability_rationale=rationale,
         scoring_model=client.model,
+        scoring_fallback=exploitability is None,
     )
 
 
@@ -92,7 +93,7 @@ def _strict_majority(
     Returns ``(exploitability, rationale, unresolved)``.
 
     - If ``quorum`` is None it defaults to ``floor(N/2) + 1`` (a genuine
-      majority; for even N this requires unanimity, for odd N a bare majority).
+      majority for any ensemble size).
     - If any single label reaches the quorum, that label wins and
       ``unresolved`` is False.
     - If no label reaches the quorum, ``unresolved`` is True and the
@@ -150,23 +151,31 @@ def score_all(
     it should appear in ``clients`` already. Enrichment and remediation are
     not fanned out — only scoring is.
     """
-    ensemble = bool(clients)
+    members = clients or []
+    validate_quorum(len(members), quorum)
+    # Reserve literal model names so generated suffixes cannot collide with them.
+    reserved = {member.model for member in members}
+    named_members: dict[str, LLMClient] = {}
+    for member in members:
+        base = member.model
+        key = base
+        index = 1
+        if key in named_members:
+            while key in reserved or key in named_members:
+                index += 1
+                key = f"{base}#{index}"
+        named_members[key] = member
     scored: list[ScoredFinding] = []
     for i, f in enumerate(findings, 1):
         print(f"[scorer] ({i}/{len(findings)}) {f.id}")
-        if not ensemble:
+        if not named_members:
             scored.append(score(f, client, few_shot=few_shot))
             continue
         votes: dict[str, str] = {}
-        # Key by model name, but disambiguate duplicates (e.g. the primary
-        # repeated in --ensemble, or the same model id via two providers) so
-        # votes never collapse — the quorum is computed on the real N.
-        seen_counts: dict[str, int] = {}
-        for c in clients or []:
-            s = score(f, c, few_shot=few_shot)
-            base = c.model
-            seen_counts[base] = seen_counts.get(base, 0) + 1
-            key = base if seen_counts[base] == 1 else f"{base}#{seen_counts[base]}"
+        scoring_fallback = False
+        for key, member in named_members.items():
+            s = score(f, member, few_shot=few_shot)
+            scoring_fallback |= s.scoring_fallback
             votes[key] = s.exploitability.value
         exploitability, rationale, unresolved = _strict_majority(votes, quorum)
         scored.append(
@@ -175,6 +184,7 @@ def score_all(
                 exploitability=exploitability,
                 exploitability_rationale=rationale,
                 scoring_model=client.model,
+                scoring_fallback=scoring_fallback,
                 exploitability_votes=votes,
                 ensemble_quorum=quorum if quorum is not None else (len(votes) // 2 + 1),
                 ensemble_unresolved=unresolved,
@@ -183,7 +193,16 @@ def score_all(
     return scored
 
 
-def _coerce_label(raw: str | None, finding: EnrichedFinding) -> Exploitability:
+def validate_quorum(size: int, quorum: int | None) -> None:
+    if quorum is None:
+        return
+    if not size:
+        raise ValueError("A quorum requires an ensemble")
+    if type(quorum) is not int or not size // 2 + 1 <= quorum <= size:
+        raise ValueError(f"Ensemble quorum must be between {size // 2 + 1} and {size}")
+
+
+def _coerce_label(raw: str | None) -> Exploitability | None:
     """Map the LLM's free-form label to a strict enum value."""
     if raw:
         cleaned = raw.strip().strip('"').strip("'").lower()
@@ -193,7 +212,10 @@ def _coerce_label(raw: str | None, finding: EnrichedFinding) -> Exploitability:
             return Exploitability.MEDIUM
         if cleaned.startswith("low"):
             return Exploitability.LOW
-    # Sensible default: CVSS >= 7.0 -> Medium, otherwise Low.
+    return None
+
+
+def _fallback_label(finding: EnrichedFinding) -> Exploitability:
     if finding.cvss is not None and finding.cvss >= 7.0:
         return Exploitability.MEDIUM
     return Exploitability.LOW

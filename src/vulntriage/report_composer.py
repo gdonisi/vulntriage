@@ -204,7 +204,9 @@ def compose(
     written: dict = {}
     if html_path:
         written["html"] = str(
-            write_html(findings, html_path, template_dir=template_dir, provider=provider, model=model)
+            write_html(
+                findings, html_path, template_dir=template_dir, provider=provider, model=model
+            )
         )
     if pdf_path:
         written["pdf"] = str(

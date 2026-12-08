@@ -2,8 +2,7 @@
 
 A "run" is just a timestamped directory under ``output/runs/`` (triage) or
 ``output/eval/`` (eval); the filesystem is the source of truth. This module
-holds only in-flight runs in memory and recovers their state from disk on
-startup so a server restart never hides a half-finished run.
+tracks live runs in memory and opens saved run metadata on demand after restart.
 
 Pipeline progress is captured by redirecting the worker's ``sys.stdout`` into
 a small ring buffer — the same ``print()`` lines the CLI emits become the live
@@ -14,17 +13,22 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import logging
 import re
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..evaluation import run_experiment
+from ..artifacts import create_run_dir, write_json
+from ..evaluation import ExperimentConfig, ModelSpec, run_experiment
 from ..llm import make_client
 from ..parser import parse
-from ..pipeline import run_pipeline
+from ..pipeline import finding_counts, run_pipeline
 from ..scanner import run_nuclei
 
 RUNS_ROOT = Path("output/runs")
@@ -37,6 +41,12 @@ RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
 INTERRUPTED = "interrupted"
+_LOGGER = logging.getLogger(__name__)
+_PUBLIC_PARAMS = (
+    "input_path", "input_paths", "scan_target", "provider", "model", "reasoning_effort",
+    "local_only", "remediate", "use_rag", "kb_path", "prompt_strategy", "asset_registry",
+    "save_intermediates", "custom_local", "quorum", "repeats",
+)
 
 
 @dataclass
@@ -49,6 +59,7 @@ class RunRecord:
     state: str = PENDING
     started_at: str = ""
     params: dict[str, Any] = field(default_factory=dict)
+    api_key: str | None = field(default=None, repr=False)
     progress: list[str] = field(default_factory=list)
     error: str | None = None
     # Triage only:
@@ -62,7 +73,7 @@ class RunRecord:
             "kind": self.kind,
             "state": self.state,
             "started_at": self.started_at,
-            "params": self.params,
+            "params": self.public_params(),
             "progress": self.progress[-40:],
             "error": self.error,
             "counts": self.counts,
@@ -70,6 +81,24 @@ class RunRecord:
             "has_report_pdf": (self.run_dir / "report.pdf").exists(),
             "has_metrics": self.metrics_path.exists() if self.metrics_path else False,
         }
+
+    def public_params(self) -> dict[str, Any]:
+        params = {key: self.params[key] for key in _PUBLIC_PARAMS if key in self.params}
+        if "ensemble" in self.params:
+            params["ensemble"] = [
+                {key: member[key] for key in ("provider", "model", "local") if key in member}
+                for member in self.params["ensemble"]
+            ]
+        return params
+
+    def persist(self, state: str) -> None:
+        write_json(self.run_dir / "run.json", {
+            "state": state,
+            "params": self.public_params(),
+            "counts": self.counts,
+            "error": self.error,
+        })
+        self.state = state
 
 
 class _StdoutCapture(io.TextIOBase):
@@ -160,7 +189,6 @@ class RunRegistry:
     def __init__(self) -> None:
         self._runs: dict[str, RunRecord] = {}
         self._lock = threading.Lock()
-        self._counter = 0
 
     def add(self, record: RunRecord) -> RunRecord:
         with self._lock:
@@ -182,7 +210,7 @@ registry = RunRegistry()
 
 
 def _started_at_from_run_id(run_id: str) -> str:
-    """Best-effort 'YYYYMMDD-HHMMSS' started_at from a '<ts>-<6hex>' run id.
+    """Best-effort 'YYYYMMDD-HHMMSS' started_at from a timestamped run ID.
 
     Uses the 15-char timestamp prefix when present so live and recovered runs
     share the same date+time (rather than only the date).
@@ -192,12 +220,51 @@ def _started_at_from_run_id(run_id: str) -> str:
     return run_id
 
 
-def _new_run_id(kind: str, ts: str) -> str:
-    """``<ts>-<6hex>`` so rapid clicks never collide."""
-    import uuid
+def reserve_triage_dir() -> Path:
+    return create_run_dir(RUNS_ROOT, datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S"))
 
-    suffix = uuid.uuid4().hex[:6]
-    return f"{ts}-{suffix}"
+
+def _start_worker(record: RunRecord, worker: Callable[[RunRecord], None]) -> str:
+    record.persist(PENDING)
+    registry.add(record)
+    thread = threading.Thread(
+        target=_run_worker,
+        args=(record, worker),
+        daemon=True,
+        name=f"{record.kind}-{record.run_id}",
+    )
+    try:
+        thread.start()
+    except RuntimeError:
+        record.error = "Could not start the background worker."
+        record.persist(FAILED)
+        raise
+    return record.run_id
+
+
+def _run_worker(record: RunRecord, worker: Callable[[RunRecord], None]) -> None:
+    try:
+        record.persist(RUNNING)
+        worker(record)
+        record.persist(DONE)
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        secrets = [record.api_key, record.params.get("custom_base_url")]
+        for member in record.params.get("ensemble", []):
+            secrets.extend((member.get("api_key"), member.get("base_url")))
+        for secret in sorted((value for value in secrets if value), key=len, reverse=True):
+            message = message.replace(secret, "[redacted]")
+        record.error = message
+        record.progress.append(f"[error] {record.error}")
+        try:
+            record.persist(FAILED)
+        except OSError:
+            record.state = FAILED
+            _LOGGER.error("Could not persist failure for run %s", record.run_id)
+    finally:
+        record.api_key = None
+        for member in record.params.get("ensemble", []):
+            member.pop("api_key", None)
 
 
 # --------------------------------------------------------------------------- #
@@ -230,11 +297,8 @@ def start_triage(
     *run_id* lets the caller preallocate the run dir (e.g. so webapp uploads
     land inside it before the worker starts); when omitted a fresh id is made.
     """
-    from datetime import UTC, datetime
-
-    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
-    run_id = run_id or _new_run_id("triage", ts)
-    run_dir = RUNS_ROOT / run_id
+    run_dir = RUNS_ROOT / run_id if run_id else reserve_triage_dir()
+    run_id = run_dir.name
     run_dir.mkdir(parents=True, exist_ok=True)
     params: dict[str, Any] = {
         "input_paths": input_paths,
@@ -249,11 +313,10 @@ def start_triage(
         "asset_registry": asset_registry,
         "save_intermediates": save_intermediates,
         "custom_base_url": custom_base_url,
-        "api_key": api_key,
         "custom_local": custom_local,
     }
     if ensemble:
-        params["ensemble"] = ensemble
+        params["ensemble"] = [dict(member) for member in ensemble]
         params["quorum"] = quorum
     record = RunRecord(
         run_id=run_id,
@@ -262,13 +325,9 @@ def start_triage(
         state=PENDING,
         started_at=_started_at_from_run_id(run_id),
         params=params,
+        api_key=api_key,
     )
-    registry.add(record)
-    t = threading.Thread(
-        target=_triage_worker, args=(record,), daemon=True, name=f"triage-{run_id}"
-    )
-    t.start()
-    return run_id
+    return _start_worker(record, _triage_worker)
 
 
 def _build_scoring_clients(record: RunRecord, primary_client: Any) -> list[Any] | None:
@@ -297,66 +356,49 @@ def _build_scoring_clients(record: RunRecord, primary_client: Any) -> list[Any] 
     return clients
 
 
-def _counts_from(prioritized: list) -> dict[str, int]:
-    return {
-        "total": len(prioritized),
-        "high": sum(1 for f in prioritized if f.exploitability.value == "High"),
-        "medium": sum(1 for f in prioritized if f.exploitability.value == "Medium"),
-        "low": sum(1 for f in prioritized if f.exploitability.value == "Low"),
-        "unresolved": sum(1 for f in prioritized if getattr(f, "ensemble_unresolved", False)),
-    }
-
-
 def _triage_worker(record: RunRecord) -> None:
-    record.state = RUNNING
     p = record.params
-    try:
-        # make_client doesn't print and may raise (bad custom config); keep it
-        # outside the capture so its error trace is recorded directly.
-        client = make_client(
-            p["provider"],
-            p["model"],
-            reasoning_effort=p["reasoning_effort"],
-            base_url=p.get("custom_base_url"),
-            api_key=p.get("api_key"),
-            local=p.get("custom_local", False),
+    # make_client doesn't print and may raise (bad custom config); keep it
+    # outside the capture so its error trace is recorded directly.
+    client = make_client(
+        p["provider"],
+        p["model"],
+        reasoning_effort=p["reasoning_effort"],
+        base_url=p.get("custom_base_url"),
+        api_key=record.api_key,
+        local=p.get("custom_local", False),
+    )
+    scoring_clients = _build_scoring_clients(record, client)
+    # Parse (and its progress prints) run inside the capture so the run's
+    # progress feed sees them, just like the scan worker.
+    with _capture_stdout(record):
+        findings: list = []
+        for ip in p["input_paths"]:
+            parsed = parse(ip)
+            findings.extend(parsed)
+            print(f"[pipeline] parsed {len(parsed)} findings from {ip}")
+        if not findings:
+            print("[pipeline] no findings to process")
+            record.counts = finding_counts([])
+            return
+        result = run_pipeline(
+            findings,
+            client,
+            out_dir=record.run_dir,
+            # Webapp always renders both HTML (for the in-app iframe) and
+            # PDF (for the download control), regardless of --remediate.
+            output_format="both",
+            remediate=p["remediate"],
+            use_rag=p["use_rag"],
+            kb_path=p["kb_path"],
+            prompt_strategy=p["prompt_strategy"],
+            asset_registry=p["asset_registry"],
+            save_intermediates_flag=p["save_intermediates"],
+            scoring_clients=scoring_clients,
+            scoring_quorum=p.get("quorum"),
         )
-        scoring_clients = _build_scoring_clients(record, client)
-        # Parse (and its progress prints) run inside the capture so the run's
-        # progress feed sees them, just like the scan worker.
-        with _capture_stdout(record):
-            findings: list = []
-            for ip in p["input_paths"]:
-                parsed = parse(ip)
-                findings.extend(parsed)
-                print(f"[pipeline] parsed {len(parsed)} findings from {ip}")
-            if not findings:
-                print("[pipeline] no findings to process")
-                record.state = DONE
-                record.counts = {"total": 0}
-                return
-            result = run_pipeline(
-                findings,
-                client,
-                out_dir=record.run_dir,
-                # Webapp always renders both HTML (for the in-app iframe) and
-                # PDF (for the download control), regardless of --remediate.
-                output_format="both",
-                remediate=p["remediate"],
-                use_rag=p["use_rag"],
-                kb_path=p["kb_path"],
-                prompt_strategy=p["prompt_strategy"],
-                asset_registry=p["asset_registry"],
-                save_intermediates_flag=p["save_intermediates"],
-                scoring_clients=scoring_clients,
-                scoring_quorum=p.get("quorum"),
-            )
-        record.counts = _counts_from(result.prioritized)
-        record.state = DONE
-    except Exception as e:  # noqa: BLE001
-        record.state = FAILED
-        record.error = f"{type(e).__name__}: {e}"
-        record.progress.append(f"[error] {record.error}")
+    record.counts = finding_counts(result.prioritized)
+
 
 
 def start_triage_scan(
@@ -379,18 +421,15 @@ def start_triage_scan(
     custom_local: bool = False,
 ) -> str:
     """Run a nuclei scan against *target*, then continue straight into triage."""
-    from datetime import UTC, datetime
-
-    ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
-    run_id = _new_run_id("triage", ts)
-    run_dir = RUNS_ROOT / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = reserve_triage_dir()
+    run_id = run_dir.name
     record = RunRecord(
         run_id=run_id,
         kind="triage",
         run_dir=run_dir,
         state=PENDING,
         started_at=_started_at_from_run_id(run_id),
+        api_key=api_key,
         params={
             "scan_target": target,
             "provider": provider,
@@ -404,66 +443,53 @@ def start_triage_scan(
             "asset_registry": asset_registry,
             "save_intermediates": save_intermediates,
             "custom_base_url": custom_base_url,
-            "api_key": api_key,
             "custom_local": custom_local,
         },
     )
     if ensemble:
-        record.params["ensemble"] = ensemble
+        record.params["ensemble"] = [dict(member) for member in ensemble]
         record.params["quorum"] = quorum
-    registry.add(record)
-    t = threading.Thread(
-        target=_triage_scan_worker, args=(record,), daemon=True, name=f"scan-{run_id}"
-    )
-    t.start()
-    return run_id
+    return _start_worker(record, _triage_scan_worker)
 
 
 def _triage_scan_worker(record: RunRecord) -> None:
-    record.state = RUNNING
     p = record.params
-    try:
-        with _capture_stdout(record):
-            # Stage 1: scan.
-            out_path = record.run_dir / "nuclei_scan.jsonl"
-            run_nuclei(p["scan_target"], out_path)
-            print(f"[pipeline] nuclei scan output saved to {out_path}")
-            findings = parse(str(out_path))
-            if not findings:
-                print("[pipeline] no findings to process")
-                record.state = DONE
-                record.counts = {"total": 0}
-                return
-            client = make_client(
-                p["provider"],
-                p["model"],
-                reasoning_effort=p["reasoning_effort"],
-                base_url=p.get("custom_base_url"),
-                api_key=p.get("api_key"),
-                local=p.get("custom_local", False),
-            )
-            scoring_clients = _build_scoring_clients(record, client)
-            result = run_pipeline(
-                findings,
-                client,
-                out_dir=record.run_dir,
-                # Always both so the PDF is downloadable from the dossier.
-                output_format="both",
-                remediate=p["remediate"],
-                use_rag=p["use_rag"],
-                kb_path=p["kb_path"],
-                prompt_strategy=p["prompt_strategy"],
-                asset_registry=p["asset_registry"],
-                save_intermediates_flag=p["save_intermediates"],
-                scoring_clients=scoring_clients,
-                scoring_quorum=p.get("quorum"),
-            )
-        record.counts = _counts_from(result.prioritized)
-        record.state = DONE
-    except Exception as e:  # noqa: BLE001
-        record.state = FAILED
-        record.error = f"{type(e).__name__}: {e}"
-        record.progress.append(f"[error] {record.error}")
+    with _capture_stdout(record):
+        # Stage 1: scan.
+        out_path = record.run_dir / "nuclei_scan.jsonl"
+        run_nuclei(p["scan_target"], out_path)
+        print(f"[pipeline] nuclei scan output saved to {out_path}")
+        findings = parse(str(out_path))
+        if not findings:
+            print("[pipeline] no findings to process")
+            record.counts = finding_counts([])
+            return
+        client = make_client(
+            p["provider"],
+            p["model"],
+            reasoning_effort=p["reasoning_effort"],
+            base_url=p.get("custom_base_url"),
+            api_key=record.api_key,
+            local=p.get("custom_local", False),
+        )
+        scoring_clients = _build_scoring_clients(record, client)
+        result = run_pipeline(
+            findings,
+            client,
+            out_dir=record.run_dir,
+            # Always both so the PDF is downloadable from the dossier.
+            output_format="both",
+            remediate=p["remediate"],
+            use_rag=p["use_rag"],
+            kb_path=p["kb_path"],
+            prompt_strategy=p["prompt_strategy"],
+            asset_registry=p["asset_registry"],
+            save_intermediates_flag=p["save_intermediates"],
+            scoring_clients=scoring_clients,
+            scoring_quorum=p.get("quorum"),
+        )
+    record.counts = finding_counts(result.prioritized)
+
 
 
 # --------------------------------------------------------------------------- #
@@ -482,18 +508,16 @@ def start_eval(
     api_key: str | None = None,
     custom_local: bool = False,
 ) -> str:
-    from datetime import UTC, datetime
-
     ts = datetime.now(tz=UTC).strftime("%Y%m%d-%H%M%S")
-    run_id = _new_run_id("eval", ts)
-    run_dir = EVAL_ROOT / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = create_run_dir(EVAL_ROOT, ts)
+    run_id = run_dir.name
     record = RunRecord(
         run_id=run_id,
         kind="eval",
         run_dir=run_dir,
         state=PENDING,
         started_at=ts,
+        api_key=api_key,
         params={
             "input_path": input_path,
             "provider": provider,
@@ -501,46 +525,34 @@ def start_eval(
             "repeats": repeats,
             "local_only": local_only,
             "custom_base_url": custom_base_url,
-            "api_key": api_key,
             "custom_local": custom_local,
         },
         metrics_path=run_dir / "metrics.json",
     )
-    registry.add(record)
-    t = threading.Thread(target=_eval_worker, args=(record,), daemon=True, name=f"eval-{run_id}")
-    t.start()
-    return run_id
+    return _start_worker(record, _eval_worker)
 
 
 def _eval_worker(record: RunRecord) -> None:
-    record.state = RUNNING
     p = record.params
-    try:
-        from ..evaluation import ExperimentConfig, ModelSpec
+    config = ExperimentConfig(
+        input_path=p["input_path"],
+        models=[
+            ModelSpec(
+                p["provider"],
+                p["model"],
+                base_url=p.get("custom_base_url"),
+                api_key=record.api_key,
+                local=p.get("custom_local", False),
+            )
+        ],
+        prompt_strategies=["few-shot", "zero-shot"],
+        rag_conditions=[True, False],
+        repeats=p["repeats"],
+        output_dir=str(record.run_dir),
+    )
+    with _capture_stdout(record):
+        run_experiment(config)
 
-        config = ExperimentConfig(
-            input_path=p["input_path"],
-            models=[
-                ModelSpec(
-                    p["provider"],
-                    p["model"],
-                    base_url=p.get("custom_base_url"),
-                    api_key=p.get("api_key"),
-                    local=p.get("custom_local", False),
-                )
-            ],
-            prompt_strategies=["few-shot", "zero-shot"],
-            rag_conditions=[True, False],
-            repeats=p["repeats"],
-            output_dir=str(record.run_dir),
-        )
-        with _capture_stdout(record):
-            run_experiment(config)
-        record.state = DONE
-    except Exception as e:  # noqa: BLE001
-        record.state = FAILED
-        record.error = f"{type(e).__name__}: {e}"
-        record.progress.append(f"[error] {record.error}")
 
 
 # --------------------------------------------------------------------------- #
@@ -569,57 +581,41 @@ def list_eval_dirs() -> list[Path]:
     )
 
 
-def recover_interrupted() -> None:
-    """On startup, mark on-disk runs lacking a final artifact as interrupted."""
-    for d in list_run_dirs():
-        run_id = d.name
-        if registry.get(run_id):
-            continue  # live
-        if not (d / "report.html").exists() and not (d / "report.pdf").exists():
-            rec = RunRecord(
-                run_id=run_id,
-                kind="triage",
-                run_dir=d,
-                state=INTERRUPTED,
-                started_at=_started_at_from_run_id(run_id),
-            )
-            _hydrate_params_from_report(rec)
-            registry.add(rec)
-    for d in list_eval_dirs():
-        run_id = d.name
-        if registry.get(run_id):
-            continue
-        if not (d / "metrics.json").exists():
-            rec = RunRecord(
-                run_id=run_id,
-                kind="eval",
-                run_dir=d,
-                state=INTERRUPTED,
-                started_at=_started_at_from_run_id(run_id),
-                metrics_path=d / "metrics.json",
-            )
-            registry.add(rec)
-
-
 def record_from_disk(run_id: str, kind: str) -> RunRecord:
     """Build a read-only record for a past run from disk (not in the live registry)."""
     root = RUNS_ROOT if kind == "triage" else EVAL_ROOT
     d = root / run_id
-    state = DONE
-    if kind == "triage":
-        if not (d / "report.html").exists() and not (d / "report.pdf").exists():
-            state = INTERRUPTED
-    else:
-        if not (d / "metrics.json").exists():
-            state = INTERRUPTED
     rec = RunRecord(
         run_id=run_id,
         kind=kind,
         run_dir=d,
-        state=state,
+        state=INTERRUPTED,
         started_at=_started_at_from_run_id(run_id),
         metrics_path=(d / "metrics.json") if kind == "eval" else None,
     )
+    try:
+        saved = json.loads((d / "run.json").read_text())
+    except FileNotFoundError:
+        # Historical triage already supports explicit HTML-only or PDF-only runs.
+        artifacts = ("report.html", "report.pdf") if kind == "triage" else ("metrics.json",)
+        if any((d / name).is_file() for name in artifacts):
+            rec.state = DONE
+    except (OSError, ValueError):
+        pass
+    else:
+        if isinstance(saved, dict):
+            state = saved.get("state")
+            if state in (DONE, FAILED):
+                rec.state = state
+            params = saved.get("params")
+            counts = saved.get("counts")
+            error = saved.get("error")
+            if isinstance(params, dict):
+                rec.params = params
+            if isinstance(counts, dict):
+                rec.counts = counts
+            if isinstance(error, str):
+                rec.error = error
     if kind == "triage":
         _hydrate_params_from_report(rec)
     return rec

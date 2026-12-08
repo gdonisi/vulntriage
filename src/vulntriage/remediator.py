@@ -144,7 +144,7 @@ def remediate_all(
     use_rag: bool = True,
 ) -> list[RemediatedFinding]:
     """Remediate a list of findings, logging progress."""
-    kb = load_kb(kb_path) if kb_path else []
+    kb = load_kb(kb_path) if use_rag and kb_path else []
     if use_rag and kb_path and not kb:
         print(f"[remediator] warning: KB not found at {kb_path}, proceeding without RAG")
     remediated: list[RemediatedFinding] = []

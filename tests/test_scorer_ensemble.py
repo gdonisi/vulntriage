@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from vulntriage.models import EnrichedFinding
 from vulntriage.scorer import _strict_majority, score_all
 
@@ -115,3 +117,33 @@ def test_score_all_ensemble_explicit_quorum():
     out = score_all([_enriched()], primary, clients=[primary, a, b], quorum=3)
     assert out[0].ensemble_unresolved is True
     assert out[0].ensemble_quorum == 3
+
+
+@pytest.mark.parametrize("labels", [
+    ("repeated", "repeated", "repeated#2"),
+    ("repeated#2", "repeated", "repeated"),
+])
+def test_vote_suffix_never_overwrites_a_literal_model_name(labels):
+    clients = [
+        _Client(name, "Low" if name.endswith("#2") else "High")
+        for name in labels
+    ]
+    finding = score_all([_enriched()], clients[0], clients=clients)[0]
+    assert finding.exploitability_votes == {
+        "repeated": "High", "repeated#2": "Low", "repeated#3": "High",
+    }
+    assert not finding.ensemble_unresolved
+
+
+@pytest.mark.parametrize("quorum", [0, 1, 4])
+def test_quorum_requires_strict_majority_within_ensemble_size(quorum):
+    client = _Client("primary", "High")
+    with pytest.raises(ValueError, match="between 2 and 3"):
+        score_all([_enriched()], client, clients=[client] * 3, quorum=quorum)
+
+
+def test_invalid_llm_label_records_a_fallback():
+    client = _Client("primary", "Unknown")
+    (finding,) = score_all([_enriched()], client)
+    assert finding.scoring_fallback
+    assert finding.exploitability.value == "Medium"

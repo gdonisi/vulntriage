@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from vulntriage.cli import build_parser, main
 
@@ -155,6 +156,7 @@ def test_main_zero_shot_no_rag(monkeypatch, capsys, tmp_path):
 
 def test_main_save_intermediates(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr("vulntriage.cli.make_client", _mock_make_client)
+    monkeypatch.chdir(tmp_path)
     inter = tmp_path / "inter"
     rc = main(
         [
@@ -165,6 +167,8 @@ def test_main_save_intermediates(monkeypatch, capsys, tmp_path):
             "--model",
             "mock",
             "--remediate",
+            "--kb",
+            str(DATA_DIR / "cve_kb.json"),
             "--save-intermediates",
             str(inter),
         ]
@@ -302,10 +306,9 @@ def test_local_only_blocks_eval_cloud_model(monkeypatch, capsys, tmp_path):
 def test_timestamped_run_dirs_not_overwritten(monkeypatch, capsys, tmp_path):
     """Two consecutive runs without --output write to distinct timestamped dirs."""
     monkeypatch.setattr("vulntriage.cli.make_client", _mock_make_client)
-    # Run into a temp output root by chdir-ing? Instead use --output to control.
-    run1 = tmp_path / "run1"
-    run2 = tmp_path / "run2"
-    for d in (run1, run2):
+    monkeypatch.setattr("vulntriage.cli._timestamp", lambda: "20261208-120000")
+    monkeypatch.chdir(tmp_path)
+    for _ in range(2):
         rc = main(
             [
                 "--input",
@@ -318,46 +321,37 @@ def test_timestamped_run_dirs_not_overwritten(monkeypatch, capsys, tmp_path):
                 str(DATA_DIR / "assets.yaml"),
                 "--remediate",
                 "--output-format",
-                "both",
-                "--output",
-                str(d),
+                "html",
             ]
         )
         assert rc == 0
-    assert (run1 / "report.html").exists() and (run2 / "report.html").exists()
-    assert (run1 / "report.pdf").exists() and (run2 / "report.pdf").exists()
+    reports = list((tmp_path / "output/runs").glob("20261208-120000-*/report.html"))
+    assert len(reports) == 2
+    assert all(json.loads((report.parent / "run.json").read_text())["state"] == "done"
+               for report in reports)
 
 
 def test_eval_timestamped_default_output_dir(monkeypatch, capsys, tmp_path):
-    """--evaluate without --output writes to a timestamped output/eval/<ts>/ dir."""
-    import os
+    """Evaluation also reserves different default directories in the same second."""
+    from datetime import datetime
 
-    import vulntriage.evaluation as ev
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 8, 12, tzinfo=tz)
 
-    captured = {}
-
-    def fake_run_experiment(config):
-        captured["output_dir"] = config.output_dir
-        return {"cells": {}, "baselines": {}}
-
-    monkeypatch.setattr(ev, "run_experiment", fake_run_experiment)
-    monkeypatch.setattr("vulntriage.cli.run_experiment", fake_run_experiment)
-    rc = main(
-        [
-            "--evaluate",
-            "--input",
-            str(DATA_DIR / "synthetic_findings.json"),
-            "--provider",
-            "lmstudio",
-            "--model",
-            "mock",
-        ]
-    )
-    assert rc == 0
-    assert captured["output_dir"].startswith("output/eval/")
-    # timestamp suffix is YYYYMMDD-HHMMSS
-    tail = os.path.basename(captured["output_dir"])
-    assert len(tail) == 15 and tail[8] == "-"
+    dataset = DATA_DIR / "synthetic_findings.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("vulntriage.evaluation.datetime", FixedDatetime)
+    monkeypatch.setattr("vulntriage.evaluation.make_client", _mock_make_client)
+    args = [
+        "--evaluate", "--input", str(dataset), "--provider", "lmstudio", "--model", "mock",
+        "--kb", str(DATA_DIR / "cve_kb.json"), "--repeats", "1",
+    ]
+    assert main(args) == main(args) == 0
+    metrics = list((tmp_path / "output/eval").glob("20261208-120000-*/metrics.json"))
+    assert len(metrics) == 2
+    assert all((file.parent / "results.csv").is_file() for file in metrics)
 
 
 def test_save_intermediates_default_path(monkeypatch, capsys, tmp_path):
@@ -553,13 +547,33 @@ def test_custom_without_local_blocked_by_local_only(capsys):
     assert "custom" in err
 
 
-def test_custom_provider_list_models():
-    """list_models accepts custom base_url and api_key."""
+def test_custom_provider_list_models(monkeypatch):
+    """The SDK receives custom credentials and returns normalized model IDs."""
     from vulntriage.llm import list_models
 
-    # For a custom provider that doesn't exist, we expect an empty list (best-effort).
-    result = list_models("custom", base_url="http://localhost:1/v1", api_key="none")
-    assert result == []
+    endpoint = "https://example.invalid/v1"
+    models = [{"body": {"model": "second"}}, SimpleNamespace(id="first"), {"model": "first"}]
+
+    def fake_openai(**kwargs):
+        assert kwargs["base_url"] == endpoint
+        assert kwargs["api_key"] == "test-key"
+        return SimpleNamespace(models=SimpleNamespace(list=lambda: SimpleNamespace(data=models)))
+
+    monkeypatch.setattr("vulntriage.llm.OpenAI", fake_openai)
+    assert list_models("custom", base_url=endpoint, api_key="test-key") == ["first", "second"]
+
+
+def test_model_listing_transport_error_is_best_effort(monkeypatch):
+    from vulntriage.llm import list_models
+
+    def offline():
+        raise OSError("Provider is offline")
+
+    def fake_openai(**kwargs):
+        return SimpleNamespace(models=SimpleNamespace(list=offline))
+
+    monkeypatch.setattr("vulntriage.llm.OpenAI", fake_openai)
+    assert list_models("custom", base_url="https://example.invalid/v1") == []
 
 
 def test_custom_provider_config_requires_base_url():

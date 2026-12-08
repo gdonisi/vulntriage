@@ -60,7 +60,19 @@ def test_models_route_best_effort_on_exception(client):
         r = client.get("/models", params={"provider": "lmstudio"})
     assert r.status_code == 200
     assert r.json()["models"] == []
-    assert "boom" in r.json()["error"]
+    assert r.json()["error"] == "Could not load models from the provider."
+
+
+def test_custom_model_lookup_uses_body(client):
+    secret = "test-only-key"
+    endpoint = "https://example.invalid/v1"
+    with patch("vulntriage.webapp.app.list_models", return_value=["custom-model"]) as lookup:
+        result = client.post(
+            "/models", data={"provider": "custom", "base_url": endpoint, "api_key": secret}
+        )
+    lookup.assert_called_once_with("custom", base_url=endpoint, api_key=secret)
+    assert result.json() == {"models": ["custom-model"], "error": None}
+    assert not result.request.url.query
 
 
 def _fake_run_pipeline(findings, client_, *, out_dir, **kwargs):
