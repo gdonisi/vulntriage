@@ -66,6 +66,8 @@ class OpenAICompatibleClient:
         self._client = OpenAI(base_url=base_url, api_key=api_key or "none")
         # Best-effort running total of tokens consumed across all calls.
         self.total_tokens: int = 0
+        self.input_tokens: int | None = 0
+        self.output_tokens: int | None = 0
 
     def complete(self, system: str, user: str) -> str:
         start = time.perf_counter()
@@ -86,6 +88,12 @@ class OpenAICompatibleClient:
         usage = getattr(resp, "usage", None)
         if usage and getattr(usage, "total_tokens", None):
             self.total_tokens += usage.total_tokens
+        self.input_tokens = _accumulate_tokens(
+            self.input_tokens, getattr(usage, "prompt_tokens", None)
+        )
+        self.output_tokens = _accumulate_tokens(
+            self.output_tokens, getattr(usage, "completion_tokens", None)
+        )
         toks = usage.total_tokens if usage and getattr(usage, "total_tokens", None) else "?"
         print(f"  [llm] model={self.model} {elapsed:.2f}s tokens={toks}")
         return content
@@ -118,6 +126,13 @@ class OpenAICompatibleClient:
                 seen.add(mid)
                 uniq.append(mid)
         return uniq
+
+
+def _accumulate_tokens(total: int | None, count: object) -> int | None:
+    """Keep an incomplete running count unknown."""
+    if total is None or type(count) is not int or count < 0:
+        return None
+    return total + count
 
 
 def _nested(obj: object, *path: str) -> str | None:

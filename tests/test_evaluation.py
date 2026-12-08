@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,9 +22,38 @@ from vulntriage.evaluation import (
     run_experiment,
     spearman_rank,
 )
+from vulntriage.llm import OpenAICompatibleClient
 from vulntriage.models import Exploitability, PrioritizedFinding
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+
+def test_client_tracks_split_usage_without_treating_missing_counts_as_zero(monkeypatch):
+    client = OpenAICompatibleClient(
+        base_url="http://localhost:1234/v1", api_key=None, model="mock", local=True
+    )
+    usages = iter(
+        [
+            SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+            SimpleNamespace(prompt_tokens=3, completion_tokens=0, total_tokens=3),
+            SimpleNamespace(prompt_tokens=4, total_tokens=5),
+            SimpleNamespace(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+        ]
+    )
+    choice = SimpleNamespace(message=SimpleNamespace(content="response"))
+    monkeypatch.setattr(
+        client._client.chat.completions,
+        "create",
+        lambda **kwargs: SimpleNamespace(choices=[choice], usage=next(usages)),
+    )
+
+    client.complete("system", "user")
+    client.complete("system", "user")
+    assert (client.total_tokens, client.input_tokens, client.output_tokens) == (15, 13, 2)
+
+    client.complete("system", "user")
+    client.complete("system", "user")
+    assert (client.total_tokens, client.input_tokens, client.output_tokens) == (22, 18, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -166,13 +196,20 @@ class _DummyClient:
         self.total_tokens = 0
 
 
-def test_run_experiment_mini(tmp_path, monkeypatch):
+@pytest.mark.parametrize("output_tokens", [12, None])
+def test_run_experiment_mini(tmp_path, monkeypatch, output_tokens):
     import vulntriage.evaluation as ev
 
     monkeypatch.setattr(
         ev, "make_client", lambda p, m, reasoning_effort=None, **kw: _DummyClient(m)
     )
-    monkeypatch.setattr(ev, "run_once", _fake_run_once)
+    def run_once(*args, **kwargs):
+        result = _fake_run_once(*args, **kwargs)
+        result.input_tokens = 30
+        result.output_tokens = output_tokens
+        return result
+
+    monkeypatch.setattr(ev, "run_once", run_once)
 
     cfg = ExperimentConfig(
         input_path=str(DATA_DIR / "synthetic_findings.json"),
@@ -190,6 +227,10 @@ def test_run_experiment_mini(tmp_path, monkeypatch):
         rows = list(csv.DictReader(f))
     # 1 model x 2 strategies x 2 rag x 2 repeats = 8 rows
     assert len(rows) == 8
+    for row in rows:
+        assert row["total_tokens"] == "42"
+        assert row["input_tokens"] == "30"
+        assert row["output_tokens"] == ("" if output_tokens is None else "12")
     assert (tmp_path / "metrics.json").exists()
     assert len(out["cells"]) == 4
     assert "cvss_only_spearman" in out["baselines"]
@@ -197,3 +238,8 @@ def test_run_experiment_mini(tmp_path, monkeypatch):
     # Perfect prediction -> F1 should be 1.0 in every cell.
     for cell in out["cells"].values():
         assert cell["f1"]["mean"] == 1.0
+        assert cell["input_tokens"] == {"mean": 30.0, "std": 0.0}
+        assert cell["output_tokens"] == {
+            "mean": output_tokens,
+            "std": None if output_tokens is None else 0.0,
+        }

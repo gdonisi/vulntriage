@@ -171,6 +171,8 @@ class RunResult:
     total_tokens: int = 0
     wall_clock: float = 0.0
     condition: dict = field(default_factory=dict)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 def run_once(
@@ -219,6 +221,8 @@ def run_once(
         total_tokens=getattr(client, "total_tokens", 0),
         wall_clock=wall,
         condition={"few_shot": few_shot, "use_rag": use_rag},
+        input_tokens=getattr(client, "input_tokens", None),
+        output_tokens=getattr(client, "output_tokens", None),
     )
 
 
@@ -264,6 +268,8 @@ def compute_metrics(result: RunResult, ground_truth: dict[str, dict]) -> dict:
         if result.wall_clock
         else 0.0,
         "total_tokens": result.total_tokens,
+        "input_tokens": result.input_tokens,
+        "output_tokens": result.output_tokens,
         "latencies": {k: round(v, 3) for k, v in result.latencies.items()},
     }
 
@@ -296,13 +302,16 @@ class ExperimentConfig:
     output_dir: str | None = None
 
 
-def _agg(values: list[float]) -> dict[str, float]:
+def _agg(values: list[float | None]) -> dict[str, float | None]:
     """Mean / std for a list of metric values."""
     if not values:
         return {"mean": 0.0, "std": 0.0}
+    known = [value for value in values if value is not None]
+    if len(known) != len(values):
+        return {"mean": None, "std": None}
     return {
-        "mean": round(statistics.mean(values), 4),
-        "std": round(statistics.stdev(values), 4) if len(values) > 1 else 0.0,
+        "mean": round(statistics.mean(known), 4),
+        "std": round(statistics.stdev(known), 4) if len(known) > 1 else 0.0,
     }
 
 
@@ -325,6 +334,8 @@ def run_experiment(config: ExperimentConfig) -> dict:
         "manual_seconds",
         "throughput_ratio",
         "total_tokens",
+        "input_tokens",
+        "output_tokens",
     ]
 
     cells: dict[str, dict] = {}
@@ -336,7 +347,7 @@ def run_experiment(config: ExperimentConfig) -> dict:
                 model_name = f"{model_spec.provider}/{model_spec.model}"
                 cell_name = f"{model_name}|{strategy}|rag={'on' if use_rag else 'off'}"
                 print(f"\n[eval] cell: {cell_name}")
-                run_metrics: dict[str, list[float]] = {k: [] for k in metric_keys}
+                run_metrics: dict[str, list[float | None]] = {k: [] for k in metric_keys}
                 for rep in range(1, config.repeats + 1):
                     print(f"[eval]   run {rep}/{config.repeats}")
                     client = make_client(
@@ -400,6 +411,8 @@ def run_experiment(config: ExperimentConfig) -> dict:
         "manual_seconds",
         "throughput_ratio",
         "total_tokens",
+        "input_tokens",
+        "output_tokens",
     ]
     with (out_dir / "results.csv").open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
